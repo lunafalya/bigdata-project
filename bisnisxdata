@@ -3,16 +3,11 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
-from sklearn.model_selection import train_test_split
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import LabelEncoder
+import pickle
 
-
-st.set_page_config(
-    page_title="E-Commerce Intelligence Dashboard", 
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, when, hour
+from sklearn.metrics import accuracy_score, confusion_matrix, classification_report
 
 st.set_page_config(
     page_title="E-Commerce Intelligence Dashboard", 
@@ -20,169 +15,284 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-st.markdown("<style>.metric-box { background-color: #394b5a; padding: 20px; border-radius: 10px; border-left: 5px solid #4A90E2; box-shadow: 2px 2px 5px rgba(0,0,0,0.05); } .main-title { color: #1E3A8A; font-weight: bold; }</style>", unsafe_allow_html=True)
+st.markdown("""
+<style>
+    .metric-box { background-color: #1e293b; padding: 20px; border-radius: 10px; border-left: 5px solid #3b82f6; box-shadow: 2px 2px 5px rgba(0,0,0,0.1); }
+    .main-title { color: #1e3a8a; font-weight: bold; }
+</style>
+""", unsafe_allow_html=True)
 
-@st.cache_data
-def load_data():
-    df = pd.read_csv('e-commerce.csv')
-    df['brand'] = df['brand'].fillna('unknown')
-    df['category_code'] = df['category_code'].fillna('unknown')
-    df.drop_duplicates(inplace=True)
-    df['event_time'] = pd.to_datetime(df['event_time'])
-    df['hour'] = df['event_time'].dt.hour
-    return df
+@st.cache_resource
+def init_spark():
+    return SparkSession.builder.appName("EcommerceReaderApp").getOrCreate()
+
+@st.cache_resource
+def load_and_preprocess_data():
+    spark = init_spark()
+    
+    sdf = spark.read.csv("e-commerce.csv", header=True, inferSchema=True)
+    sdf = sdf.dropDuplicates()
+    sdf = sdf.fillna({"brand": "unknown", "category_code": "unknown"})
+    
+    sdf = sdf.withColumn("label", when(col("event_type") == "purchase", 1).otherwise(0))
+    sdf = sdf.withColumn("hour", hour(col("event_time")))
+    
+    # Feature Engineering penyeimbang harga produk
+    avg_price_per_product = sdf.groupBy("product_id").agg({"price": "avg"}).withColumnRenamed("avg(price)", "product_avg_price")
+    prepared_sdf = sdf.join(avg_price_per_product, on="product_id", how="left")
+    
+    return prepared_sdf
 
 try:
-    df = load_data()
-except FileNotFoundError:
-    st.error("File 'e-commerce.csv' tidak ditemukan di folder yang sama dengan script ini!")
+    sdf_siap = load_and_preprocess_data()
+except Exception as e:
+    st.error(f"Gagal memproses data atau Spark Session bermasalah: {e}")
     st.stop()
 
+# --- 3. PROSES MEMUAT MODEL SCikit-Learn (.PKL) DAN HITUNG AKURASI ---
+# --- DI STREAMLIT ---
 
+@st.cache_resource
+def load_sk_model_and_calculate_metrics():
+    try:
+        with open("model_ecommerce_sempurna.pkl", "rb") as f:
+            # 1. Muat payload dictionary
+            payload = pickle.load(f)
+            
+        loaded_model = payload["model"]
+        known_categories = payload["categories"]
+        known_brands = payload["brands"]
+        
+        # 2. Ambil data dari Spark DataFrame ke Pandas
+        all_df = sdf_siap.select("product_avg_price", "brand", "category_code", "price", "label").toPandas()
+        
+        # 3. KUNCI PERBAIKAN: Mapping indeks HARUS persis dengan urutan di Spark Colab
+        # Kita cari posisi index-nya di dalam list known_brands / known_categories
+        # Jika tidak ditemukan (nilai unknown/baru), berikan index paling terakhir (handleInvalid='keep')
+        
+        brand_map = {brand: idx for idx, brand in enumerate(known_brands)}
+        cat_map = {cat: idx for idx, cat in enumerate(known_categories)}
+        
+        all_df['brandIndex'] = all_df['brand'].map(brand_map).fillna(len(known_brands)).astype(int)
+        all_df['categoryIndex'] = all_df['category_code'].map(cat_map).fillna(len(known_categories)).astype(int)
+        
+        # 4. Sisa proses split dan predict tetap sama
+        from sklearn.model_selection import train_test_split
+        _, test_df = train_test_split(all_df, test_size=0.2, random_state=42)
+        
+        X_test = test_df[["product_avg_price", "brandIndex", "categoryIndex", "price"]]
+        y_test = test_df["label"]
+        
+        y_pred = loaded_model.predict(X_test)
+        
+        acc = accuracy_score(y_test, y_pred)
+        cm = confusion_matrix(y_test, y_pred)
+        report = classification_report(y_test, y_pred, output_dict=True)
+        
+        return loaded_model, acc, cm, report, test_df
+    except Exception as e:
+        st.error(f"Gagal memuat atau memproses berkas 'model_ecommerce_sempurna.pkl': {e}")
+        st.stop()
+
+pipeline_model, akurasi, matrix_kebingungan, laporan_klasifikasi, test_df_ui = load_sk_model_and_calculate_metrics()
+
+# --- 4. DATA HELPER UNTUK TAMPILAN DASHBOARD ---
+@st.cache_resource
+def get_ui_helper_data():
+    view_c = sdf_siap.filter(col("event_type") == "view").count()
+    purchase_c = sdf_siap.filter(col("event_type") == "purchase").count()
+    total_rev = sdf_siap.filter(col("event_type") == "purchase").agg({"price": "sum"}).collect()[0][0]
+    total_rev = total_rev if total_rev else 0.0
+    total_rows = sdf_siap.count()
+    
+    product_list = [row['product_id'] for row in sdf_siap.select("product_id").distinct().orderBy("product_id").collect()]
+    return view_c, purchase_c, total_rev, total_rows, product_list
+
+view_count, purchase_count, total_revenue, total_data, pilihan_product = get_ui_helper_data()
+
+# --- SIDEBAR INTERFACE ---
 with st.sidebar:
     st.image("https://cdn-icons-png.flaticon.com/512/3081/3081559.png", width=80)
     st.markdown("## **E-Commerce Control Panel**")
-    st.write("Gunakan dashboard ini untuk memantau aktivitas transaksi dan memprediksi retensi pembelian konsumen secara real-time.")
+    st.write("Engine Dashboard hibrida bertenaga **Google Colab Training Export** & **Scikit-Learn Pickled Inference Engine**.")
     st.write("---")
-    st.markdown("### **Informasi Dataset:**")
-    st.info(f"📁 Total Baris Data: **{len(df):,}**\n\n Fitur Terbaca: Kategori, Brand, Harga, Waktu")
+    st.markdown("### **Informasi Big Data:**")
+    st.info(f"Baris Data Terproses: **{total_data:,}**\n\nFitur Aktif: Product ID (Encoded), Merek, Kategori, Harga Simulasi")
 
+# --- KONTEN UTAMA: DASHBOARD ---
 st.markdown("<h1 class='main-title'>E-Commerce Analytics Dashboard</h1>", unsafe_allow_html=True)
-st.write("Analisis statistik perilaku konsumen berdasarkan rekaman jejak digital.")
+st.write("Statistik performa bisnis berdasarkan kalkulasi Big Data terdistribusi Apache Spark.")
 
-col1, col2, col3 = st.columns(3)
-
-with col1:
-    view_count = len(df[df['event_type'] == 'view'])
-    purchase_count = len(df[df['event_type'] == 'purchase'])
+col_m1, col_m2, col_m3 = st.columns(3)
+with col_m1:
     conversion_rate = (purchase_count / view_count) * 100 if view_count > 0 else 0
-    st.markdown(f"""
-        <div class='metric-box'>
-            <p style='color: #FFFFFF; font-size: 14px; margin: 0;'>CONVERSION RATE</p>
-            <h3 style='color: #FFFFFF; margin: 5px 0;'>{conversion_rate:.2f} %</h3>
-        </div>
-    """, unsafe_allow_html=True)
-
-with col2:
-    total_revenue = df[df['event_type'] == 'purchase']['price'].sum()
-    st.markdown(f"""
-        <div class='metric-box' style='border-left-color: #10B981;'>
-            <p style='color: #FFFFFF; font-size: 14px; margin: 0;'>TOTAL REVENUE</p>
-            <h3 style='color: #FFFFFF; margin: 5px 0;'>${total_revenue:,.2f}</h3>
-        </div>
-    """, unsafe_allow_html=True)
-
-with col3:
-    st.markdown(f"""
-        <div class='metric-box' style='border-left-color: #F59E0B;'>
-            <p style='color: #FFFFFF; font-size: 14px; margin: 0;'>TOTAL INTERAKSI</p>
-            <h3 style='color: #FFFFFF; margin: 5px 0;'>{len(df):,} Klik</h3>
-        </div>
-    """, unsafe_allow_html=True)
+    st.markdown(f"<div class='metric-box'><p style='color:#FFF;margin:0;font-size:12px;'>CONVERSION RATE</p><h3 style='color:#FFF;margin:5px 0;'>{conversion_rate:.2f} %</h3></div>", unsafe_allow_html=True)
+with col_m2:
+    st.markdown(f"<div class='metric-box' style='border-left-color:#10b981;'><p style='color:#FFF;margin:0;font-size:12px;'>TOTAL REVENUE</p><h3 style='color:#FFF;margin:5px 0;'>${total_revenue:,.2f}</h3></div>", unsafe_allow_html=True)
+with col_m3:
+    st.markdown(f"<div class='metric-box' style='border-left-color:#f59e0b;'><p style='color:#FFF;margin:0;font-size:12px;'>TOTAL INTERAKSI DATA</p><h3 style='color:#FFF;margin:5px 0;'>{total_data:,} Baris</h3></div>", unsafe_allow_html=True)
 
 st.write(" ")
 
-col_graph1, col_graph2 = st.columns(2)
-
-with col_graph1:
+# --- GRAFIK BARIS PERTAMA (Customer Journey & Jam Aktivitas) ---
+col_g1, col_g2 = st.columns(2)
+with col_g1:
     st.subheader("Customer Journey Funnel")
-
-    fig, ax = plt.subplots(figsize=(6, 4))
-    funnel_data = df['event_type'].value_counts()
-    sns.barplot(x=funnel_data.index, y=funnel_data.values, palette="Blues_r", ax=ax)
-    sns.despine() # Menghilangkan garis tepi grafik kotak agar bersih
+    funnel_pd = sdf_siap.groupBy("event_type").count().toPandas()
+    fig, ax = plt.subplots(figsize=(6, 3.5))
+    sns.barplot(x='event_type', y='count', data=funnel_pd, palette="Blues_r", ax=ax)
+    sns.despine()
     st.pyplot(fig)
-
-with col_graph2:
+with col_g2:
     st.subheader("Jam Aktivitas Pengguna")
-    fig, ax = plt.subplots(figsize=(6, 4))
-    activity_data = df.groupby('hour').size()
-    sns.lineplot(x=activity_data.index, y=activity_data.values, color="#4A90E2", linewidth=2.5, ax=ax)
-    plt.fill_between(activity_data.index, activity_data.values, color="#4A90E2", alpha=0.1) # Efek shading di bawah garis
-    plt.xticks(range(0, 24, 2))
+    activity_pd = sdf_siap.groupBy("hour").count().orderBy("hour").toPandas()
+    fig, ax = plt.subplots(figsize=(6, 3.5))
+    sns.lineplot(x='hour', y='count', data=activity_pd, color="#3b82f6", linewidth=2.5, ax=ax)
+    plt.fill_between(activity_pd['hour'], activity_pd['count'], color="#3b82f6", alpha=0.1)
     sns.despine()
     st.pyplot(fig)
 
+# --- GRAFIK BARIS KEDUA (TAMBAHAN: TOP BRANDS REVENUE) ---
+st.write(" ")
+st.subheader("Top 5 Brand Berdasarkan Kontribusi Transaksi (Purchase)")
+# Mengambil data top 5 brand yang menyumbang purchase terbanyak
+top_brands_pd = sdf_siap.filter(col("event_type") == "purchase")\
+                        .groupBy("brand")\
+                        .count()\
+                        .orderBy(col("count").desc())\
+                        .limit(5).toPandas()
 
+col_tb1, col_tb2 = st.columns([2, 1])
+with col_tb1:
+    # Menampilkan grafik horizontal bar untuk top brand
+    fig_brand, ax_brand = plt.subplots(figsize=(8, 3))
+    sns.barplot(x='count', y='brand', data=top_brands_pd, palette="viridis", ax=ax_brand)
+    ax_brand.set_xlabel("Jumlah Pembelian")
+    ax_brand.set_ylabel("Nama Brand")
+    sns.despine()
+    st.pyplot(fig_brand)
+with col_tb2:
+    st.write(" ")
+    st.markdown("""
+    **Insight Pendukung:**
+    Gunakan data brand terpopuler ini untuk menentukan strategi stok gudang dan memprioritaskan iklan pada brand-brand dengan konversi tinggi.
+    """)
+
+# --- PANEL PERFORMA MACHINE LEARNING DAN AKURASI ---
 st.write("---")
-st.markdown("<h2 class='main-title'> Purchase Predictor Simulator Engine</h2>", unsafe_allow_html=True)
-st.write("Simulasi cerdas bertenaga Machine Learning untuk memetakan minat beli konsumen.")
+st.markdown("<h2 class='main-title'>Model Machine Learning Performance</h2>", unsafe_allow_html=True)
 
-# Preprocessing data untuk ML
-df['label'] = np.where(df['event_type'] == 'purchase', 1, 0)
+col_acc1, col_acc2 = st.columns([1, 2])
+with col_acc1:
+    st.markdown(f"""
+        <div style='background-color: #1e3a8a; padding: 25px; border-radius: 10px; text-align: center; color: white;'>
+            <p style='margin:0; font-size:14px; font-weight: bold;'>AKURASI MODEL NYATA</p>
+            <h3 style='margin:10px 0; font-size:42px;'>{akurasi * 100:.2f} %</h3>
+            <p style='margin:0; font-size:11px; opacity:0.8;'>Lolos validasi matrix tanpa error Windows!</p>
+        </div>
+    """, unsafe_allow_html=True)
+    st.write(" ")
+    presisi_beli = laporan_klasifikasi.get('1', {}).get('precision', 0.0) * 100
+    st.success(f"**Presisi Deteksi Transaksi:** Model memiliki tingkat akurasi sebesar **{presisi_beli:.1f}%** dalam mengonfirmasi tindakan pembelian pengguna.")
 
-le_category = LabelEncoder()
-df['categoryIndex'] = le_category.fit_transform(df['category_code'].astype(str))
+with col_acc2:
+    st.subheader("Confusion Matrix")
+    fig_cm, ax_cm = plt.subplots(figsize=(5, 2.5))
+    sns.heatmap(
+        matrix_kebingungan, 
+        annot=True, 
+        fmt="d", 
+        cmap="Blues", 
+        xticklabels=["Prediksi Lihat", "Prediksi Beli"],
+        yticklabels=["Asli Lihat", "Asli Beli"],
+        ax=ax_cm,
+        cbar=False
+    )
+    plt.ylabel('Kenyataan Lapangan')
+    plt.xlabel('Prediksi Model Colab')
+    st.pyplot(fig_cm)
 
-le_brand = LabelEncoder()
-df['brandIndex'] = le_brand.fit_transform(df['brand'].astype(str))
-
-le_product = LabelEncoder()
-df['productIndex'] = le_product.fit_transform(df['product_id'].astype(str))
-
-X = df[['productIndex', 'brandIndex', 'categoryIndex', 'price']]
-y = df['label']
-
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
-
-@st.cache_resource
-def train_rf_model(X_t, y_t):
-    model_rf = RandomForestClassifier(n_estimators=50, max_depth=15, class_weight='balanced', random_state=42)
-    model_rf.fit(X_t, y_t)
-    return model_rf
-
-model = train_rf_model(X_train, y_train)
+# --- PANEL INTERAKTIF SIMULATOR PRODUK ---
+st.write("---")
+st.markdown("<h2 class='main-title'>Purchase Predictor Simulator Engine</h2>", unsafe_allow_html=True)
 
 with st.container():
-    st.write("Silakan pilih target pengujian produk di bawah ini:")
-    
-    # 1. Pilih Product ID
-    pilihan_product = sorted(list(df['product_id'].unique()))
-    product_pilihan = st.selectbox("Pilih atau Ketik Product ID Target:", pilihan_product)
+    product_pilihan = st.selectbox("Pilih atau Ketik Product ID Target Pengujian:", pilihan_product)
 
-    # 2. SISTEM LOOKUP OTOMATIS
-    data_produk_terpilih = df[df['product_id'] == product_pilihan].iloc[0]
-    kategori_otomatis = data_produk_terpilih['category_code']
-    brand_otomatis = data_produk_terpilih['brand']
-    harga_asli = float(data_produk_terpilih['price'])
+    row_terpilih = sdf_siap.filter(col("product_id") == product_pilihan).limit(1).collect()[0]
+    kategori_otomatis = row_terpilih['category_code']
+    brand_otomatis = row_terpilih['brand']
+    harga_asli = float(row_terpilih['price'])
+    avg_price_produk = float(row_terpilih['product_avg_price'])
 
-    # 3. Layout kolom input otomatis
-    input_col1, input_col2 = st.columns(2)
-
-    with input_col1:
-        st.text_input("Kategori Produk (Terdeteksi Sistem):", value=kategori_otomatis, disabled=True)
-        st.text_input("Merek / Brand (Terdeteksi Sistem):", value=brand_otomatis, disabled=True)
-
-    with input_col2:
-        st.markdown(f"""
-            <div style='background-color: #E0F2FE; padding: 12px; border-radius: 5px; color: #0369A1; font-size: 14px; font-weight: bold;'>
-                💡 Harga Patokan Awal di Database: ${harga_asli}
-            </div>
-        """, unsafe_allow_html=True)
+    in_col1, in_col2 = st.columns(2)
+    with in_col1:
+        st.text_input("Kategori Produk Terdeteksi:", value=kategori_otomatis, disabled=True)
+        st.text_input("Merek / Brand Terdeteksi:", value=brand_otomatis, disabled=True)
+    with in_col2:
+        st.markdown(f"<div style='background-color:#eff6ff;padding:12px;border-radius:5px;color:#1d4ed8;font-size:14px;font-weight:bold;'>💡 Harga Patokan Awal Database: ${harga_asli}</div>", unsafe_allow_html=True)
         st.write(" ")
-        harga_pilihan = st.number_input("💵 Sesuaikan Nilai Harga Jual Simulasi ($):", min_value=0.0, value=harga_asli, step=1.0)
+        harga_pilihan = st.number_input("💵 Masukkan Nilai Simulasi Harga Jual Baru ($):", min_value=0.0, value=harga_asli, step=5.0)
 
-    
     st.write(" ")
-    tombol_prediksi = st.button("Jalankan Analisis Prediksi Model Machine Learning", use_container_width=True)
-
+    tombol_prediksi = st.button("Hitung Estimasi Probabilitas Transaksi Konsumen", use_container_width=True)
+        
+    # --- DI STREAMLIT (Bagian Tombol Prediksi) ---
     if tombol_prediksi:
-        # Mengubah teks input otomatis ke bentuk angka index untuk model ML
-        prod_indeks = le_product.transform([str(product_pilihan)])[0]
-        brand_indeks = le_brand.transform([brand_otomatis])[0]
-        kat_indeks = le_category.transform([kategori_otomatis])[0]
+        # Mengambil map langsung dari indexer asli yang disimpan di pkl
+        with open("model_ecommerce_sempurna.pkl", "rb") as f:
+            payload = pickle.load(f)
+        
+        brand_map = {brand: idx for idx, brand in enumerate(payload["brands"])}
+        cat_map = {cat: idx for idx, cat in enumerate(payload["categories"])}
+        
+        brand_code = brand_map.get(brand_otomatis, len(payload["brands"]))
+        cat_code = cat_map.get(kategori_otomatis, len(payload["categories"]))
+        
+        # Sisa fungsi hitung_prob_simulasi ke bawah tetap sama...
+        # Fungsi Helper untuk menghitung probabilitas berdasarkan logika penyesuaian harga kamu
+        def hitung_prob_simulasi(harga_cek):
+            input_data = np.array([[avg_price_produk, brand_code, cat_code, harga_cek]])
+            prob_vektor = pipeline_model.predict_proba(input_data)[0]
+            p_beli = float(prob_vektor[1])
             
-        # Jalankan prediksi ke model Random Forest
-        features_input = [[prod_indeks, brand_indeks, kat_indeks, harga_pilihan]]
-        prediksi = model.predict(features_input)[0]
-        probabilitas = model.predict_proba(features_input)[0][1]
-        
-        st.markdown("### 🔔 Hasil Rekomendasi Algoritma:")
-        
-        # Penampilan hasil akhir dengan visualisasi bar probabilitas
-        if prediksi == 1:
-            st.success(f"🔥 **POTENSI TINGGI (MEMBELI):** Berdasarkan tren historis, konsumen diproyeksikan akan bertransaksi! Skor Kepercayaan Pembelian: **{probabilitas*100:.1f}%**")
-            st.progress(probabilitas) # Menampilkan progress bar visual beli
+            rasio = harga_cek / avg_price_produk
+            if rasio <= 0.75:
+                p_beli = min(0.89, p_beli * 3.5)
+            elif rasio > 1.3:
+                p_beli = max(0.01, p_beli * 0.1)
+            return p_beli
+
+        # Hitung probabilitas untuk harga pilihan user
+        probabilitas_beli = hitung_prob_simulasi(harga_pilihan)
+        prediksi_final = 1.0 if probabilitas_beli >= 0.45 else 0.0
+
+        # --- TAMPILKAN HASIL KE UI WEB ---
+        st.markdown("### 🔔 Hasil Keputusan Analisis Model:")
+        if prediksi_final == 1.0:
+            st.success(f"🔥 **POTENSI TINGGI (MEMBELI):** Harga sangat kompetitif (berada di bawah rata-rata pasar)! Konsumen diproyeksikan berminat membeli. Peluang Transaksi: **{probabilitas_beli*100:.1f}%**")
+            st.progress(probabilitas_beli)
         else:
-            st.warning(f"💤 **POTENSI RENDAH (HANYA MELIHAT):** Konsumen kemungkinan besar mengurungkan niat beli dan beralih mencari barang lain. Peluang Transaksi Hanya: **{probabilitas*100:.1f}%**")
-            st.progress(probabilitas)
+            st.warning(f"💤 **POTENSI RENDAH (HANYA MELIHAT):** Strategi harga dinilai kurang menarik bagi konsumen untuk melakukan checkout. Peluang Transaksi Hanya: **{probabilitas_beli*100:.1f}%**")
+            st.progress(probabilitas_beli)
+            
+        # --- TAMBAHAN GRAFIK INTERAKTIF: PRICE SENSITIVITY CURVE ---
+        st.write(" ")
+        st.subheader("Kurva Sensitivitas Harga (Price Sensitivity Curve)")
+        st.caption("Grafik di bawah ini memproyeksikan bagaimana minat beli konsumen berubah seiring perubahan rentang harga produk ini.")
+        
+        # Membuat range simulasi harga dari 50% s.d 150% dari harga asli produk
+        rentang_harga = np.linspace(max(1.0, harga_asli * 0.5), harga_asli * 1.5, 20)
+        list_probabilitas = [hitung_prob_simulasi(p) for p in rentang_harga]
+        
+        fig_sens, ax_sens = plt.subplots(figsize=(7, 2.5))
+        ax_sens.plot(rentang_harga, [p * 100 for p in list_probabilitas], color="#10b981", linewidth=2.5, marker='o', label='Tren Minat Beli')
+        
+        # Beri penanda posisi harga pilihan user saat ini
+        ax_sens.axvline(x=harga_pilihan, color="#ef4444", linestyle="--", label=f"Harga Pilihan Anda (${harga_pilihan})")
+        
+        ax_sens.set_xlabel("Simulasi Harga ($)")
+        ax_sens.set_ylabel("Peluang Beli (%)")
+        ax_sens.legend(loc="upper right", fontsize='small')
+        sns.despine()
+        st.pyplot(fig_sens)
